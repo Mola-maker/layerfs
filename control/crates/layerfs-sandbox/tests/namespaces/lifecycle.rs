@@ -2233,3 +2233,31 @@ fn slow_sink_drains_all_closed_output_without_reporting_output_held() {
     sandbox.delete().unwrap();
     assert!(!sandbox_group.exists());
 }
+
+/// The Sandbox's `/dev/fuse` is a node of its own, not the host's bound in:
+/// the daemon narrows `/dev/fuse` to its owner, and on a bind that chmod
+/// reached the host's device and locked ordinary users out of host mounts.
+/// Same conditions as the lifecycle tests; without them it says SKIPPED.
+#[test]
+fn the_sandbox_fuse_device_is_not_the_hosts() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces fuse device: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("fuse-device");
+    let provider = fixture.provider().unwrap();
+    let sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let host = fs::metadata("/dev/fuse").unwrap();
+    let inside = fs::metadata(daemon_side(&sandbox, "/dev/fuse")).unwrap();
+    assert_eq!(
+        inside.rdev(),
+        host.rdev(),
+        "the Sandbox's node is not the FUSE device"
+    );
+    assert_ne!(
+        (inside.dev(), inside.ino()),
+        (host.dev(), host.ino()),
+        "the Sandbox's /dev/fuse is the host's node: a chmod in the Sandbox changes the host"
+    );
+    drop(sandbox);
+}

@@ -284,6 +284,29 @@ pub(super) fn pivot(root: &Path) -> Result<(), String> {
     chdir("/").map_err(|error| format!("entering the Sandbox's root: {error}"))
 }
 
+/// The Sandbox's own `/dev/fuse`: a character device with the host node's
+/// numbers, owned by root, keeping the host node's permissions. Its metadata
+/// is the tmpfs's, so a chmod inside the Sandbox stays inside it.
+fn own_fuse(source: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let host =
+        fs::symlink_metadata(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    if !host.file_type().is_char_device() {
+        return Err(format!("{} is not a character device", source.display()));
+    }
+    fs::remove_file(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    nix::sys::stat::mknod(
+        target,
+        nix::sys::stat::SFlag::S_IFCHR,
+        nix::sys::stat::Mode::from_bits_truncate(host.mode() as nix::libc::mode_t),
+        host.rdev(),
+    )
+    .map_err(|error| format!("creating {}: {error}", target.display()))?;
+    // mknod applies the umask; the node keeps the host node's mode
+    fs::set_permissions(target, fs::Permissions::from_mode(host.mode() & 0o7777))
+        .map_err(|error| format!("{}: {error}", target.display()))
+}
+
 /// A private `/dev`: the basic devices, a `devpts` of its own for pseudo
 /// terminals, and a `shm` directory for what expects one.
 fn devices(dev: &Path) -> Result<(), String> {
@@ -298,6 +321,13 @@ fn devices(dev: &Path) -> Result<(), String> {
         // placeholder in the private tmpfs
         let target = dev.join(name);
         fs::write(&target, b"").map_err(|error| format!("{}: {error}", target.display()))?;
+        if name == "fuse" {
+            // The daemon narrows `/dev/fuse` to its owner. A bind mount shares
+            // the host's inode, so that chmod would change the host's device;
+            // the Sandbox gets a node of its own on the private tmpfs instead.
+            own_fuse(&source, &target)?;
+            continue;
+        }
         bind(&source, &target, false)?;
     }
     let pts = dev.join("pts");
